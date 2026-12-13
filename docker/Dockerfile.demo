@@ -1,0 +1,88 @@
+#### Headless GPU demo image for Dataflow ORB-SLAM2 (Aldegheri et al., IROS 2019).
+####
+#### The upstream `Dockerfile` cannot be built any more: it has a Dockerfile parse error
+#### (a missing line continuation before `&& echo "#!/bin/bash"`), uses `source` under /bin/sh,
+#### and its base image `nvidia/cuda:10.2-cudnn8-devel-ubuntu18.04` was removed from Docker Hub.
+#### This image rebuilds the same stack on CUDA 11.1 (first CUDA release with sm_86 / Ampere):
+####   Ubuntu 18.04, CUDA 11.1.1, OpenCV 3.4.16 + contrib CUDA modules (the 3.4 release line
+####   requested by CMakeLists.txt; 3.4.3 does not build with CUDA 11), Pangolin v0.6, Eigen 3.3,
+####   the bundled DBoW2/g2o, and the mono_kitti example built with the custom GPU feature
+####   extraction (USE_CUSTOM_VX=ON, USE_CUSTOM_VX_GPU=ON). ROS is not installed (ROS nodes are
+####   optional examples and not needed for the paper's KITTI monocular experiments).
+####
+#### Build (from the repository root; CUDA_ARCH_BIN selects the OpenCV CUDA targets):
+####   docker build -f docker/Dockerfile.demo --build-arg JOBS=3 --build-arg CUDA_ARCH_BIN=8.6 \
+####     -t osrr/xaldyz__dataflow-orbslam:demo .
+####
+#### Data: KITTI odometry sequence 04 is the raw drive 2011_09_30_drive_0016 (frames 0-270).
+#### Fetch the raw "synced+rectified" zip (1.1 GB, KITTI licence terms apply) and convert it:
+####   docker/fetch_kitti_raw.sh <data>          # downloads + writes <data>/seq04/{image_0,times.txt,gt_oxts.txt}
+####
+#### Run the demo (NVIDIA GPU required; Pangolin viewer runs inside Xvfb):
+####   docker run --rm --gpus all --name osrr_dfslam -v <data>/seq04:/data:ro \
+####     osrr/xaldyz__dataflow-orbslam:demo
+#### It runs mono_kitti on the sequence, then aligns the estimated camera trajectory to the
+#### OXTS ground truth (Sim(3), monocular scale) and prints the tracking statistics and
+#### "[demo] RESULT: PASS|FAIL". Environment variables: DEMO_END_FRAME (default all),
+#### DEMO_ATE_MAX (default 2.0 m), DEMO_OUT (output directory, default a temporary directory),
+#### DEMO_SETTINGS (default Examples/Monocular/KITTI04-12.yaml).
+ARG CUDA_IMAGE=nvidia/cuda:11.1.1-devel-ubuntu18.04
+FROM ${CUDA_IMAGE}
+
+ARG JOBS=3
+ARG CUDA_ARCH_BIN=8.6
+ARG OPENCV_VERSION=3.4.16
+ARG PANGOLIN_VERSION=v0.6
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake git ca-certificates wget pkg-config \
+        libeigen3-dev libglew-dev libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri \
+        libgtk2.0-dev libpng-dev libjpeg-dev libtiff-dev \
+        xvfb xauth python3 python3-numpy \
+    && rm -rf /var/lib/apt/lists/*
+
+# OpenCV 3.4.x with the CUDA modules used by custom_openvx (cudafilters, cudawarping, ...).
+RUN git clone --depth 1 -b ${OPENCV_VERSION} https://github.com/opencv/opencv.git /opt/src/opencv \
+    && git clone --depth 1 -b ${OPENCV_VERSION} https://github.com/opencv/opencv_contrib.git /opt/src/opencv_contrib \
+    && cmake -H/opt/src/opencv -B/opt/src/opencv/build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DOPENCV_EXTRA_MODULES_PATH=/opt/src/opencv_contrib/modules \
+        -DBUILD_LIST=core,imgproc,imgcodecs,highgui,videoio,features2d,flann,calib3d,photo,video,objdetect,ml,cudev,cudaarithm,cudafilters,cudawarping,cudafeatures2d \
+        -DWITH_CUDA=ON -DCUDA_ARCH_BIN=${CUDA_ARCH_BIN} -DCUDA_ARCH_PTX= \
+        -DWITH_CUBLAS=OFF -DWITH_CUFFT=OFF -DWITH_NVCUVID=OFF \
+        -DWITH_GTK=ON -DWITH_QT=OFF -DWITH_OPENCL=OFF -DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF \
+        -DWITH_1394=OFF -DWITH_IPP=OFF -DWITH_PTHREADS_PF=OFF \
+        -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_DOCS=OFF \
+        -DBUILD_opencv_python2=OFF -DBUILD_opencv_python3=OFF -DBUILD_JAVA=OFF \
+    && cmake --build /opt/src/opencv/build --target install -- -j"${JOBS}" \
+    && rm -rf /opt/src/opencv /opt/src/opencv_contrib && ldconfig
+
+# Pangolin (viewer used by ORB-SLAM2); v0.6 is the last C++11-compatible release.
+RUN git clone --depth 1 -b ${PANGOLIN_VERSION} https://github.com/stevenlovegrove/Pangolin.git /opt/src/Pangolin \
+    && cmake -H/opt/src/Pangolin -B/opt/src/Pangolin/build -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_EXAMPLES=OFF -DBUILD_TESTS=OFF -DBUILD_PANGOLIN_PYTHON=OFF \
+    && cmake --build /opt/src/Pangolin/build --target install -- -j"${JOBS}" \
+    && rm -rf /opt/src/Pangolin && ldconfig
+
+COPY . /opt/dataflow-orbslam
+WORKDIR /opt/dataflow-orbslam
+
+# Bundled DBoW2 / g2o, vocabulary, then the main library + mono_kitti (custom GPU extraction).
+RUN for d in DBoW2 g2o; do \
+        cmake -HThirdparty/$d -BThirdparty/$d/build -DCMAKE_BUILD_TYPE=Release \
+        && cmake --build Thirdparty/$d/build -- -j"${JOBS}" || exit 1; \
+    done \
+    && tar -xzf Vocabulary/ORBvoc.txt.tar.gz -C Vocabulary \
+    && cmake -H. -Bbuild -DCMAKE_BUILD_TYPE=Release \
+        -DUSE_CUSTOM_VX=ON -DUSE_CUSTOM_VX_GPU=ON -DUSE_PIPELINE=OFF -DSYNC_TYPE=0 \
+        -DCUDA_NVCC_FLAGS="-arch=sm_${CUDA_ARCH_BIN/./}" \
+    && cmake --build build -- -j"${JOBS}" \
+    && ls -l build/mono_kitti libs/*/libORB_SLAM2.so
+
+RUN useradd -m -u 1000 slam && chown -R slam:slam /opt/dataflow-orbslam
+USER slam
+ENV DEMO_DATA=/data
+CMD ["bash", "/opt/dataflow-orbslam/docker/run_demo.sh"]
